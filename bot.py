@@ -670,3 +670,55 @@ async def broadcast_start(call: CallbackQuery, state: FSMContext):
     await state.set_state(Broadcast.msg)
     await call.message.edit_text(
         "📨 Hammaga yuboriladigan xabarni yuboring (matn, rasm va h.k.).",
+        reply_markup=cancel_kb(),
+    )
+    await call.answer()
+
+
+@admin_router.message(Broadcast.msg)
+async def broadcast_send(message: Message, state: FSMContext, bot: Bot):
+    await state.clear()
+    ok = fail = 0
+    status = await message.answer("⏳ Yuborilmoqda...")
+    async for u in users.find({}):
+        try:
+            await bot.copy_message(u["_id"], message.chat.id, message.message_id)
+            ok += 1
+        except Exception:
+            fail += 1
+        await asyncio.sleep(0.05)
+    await status.edit_text(f"✅ Yuborildi: {ok}\n❌ Yetib bormadi: {fail}", reply_markup=admin_menu())
+
+
+# ---------------- Web server (Render uchun) va ishga tushirish ----------------
+
+async def health(request):
+    return web.Response(text="OK")
+
+
+async def main():
+    from aiogram.client.default import DefaultBotProperties
+    from aiogram.enums import ParseMode
+
+    bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    dp = Dispatcher(storage=MemoryStorage())
+    dp.include_router(admin_router)
+    dp.include_router(user_router)
+
+    # Bir odam bir konkursda faqat bir marta qatnashishi uchun
+    await participants.create_index([("gid", 1), ("uid", 1)], unique=True)
+
+    app = web.Application()
+    app.router.add_get("/", health)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", PORT).start()
+
+    asyncio.create_task(giveaway_watcher(bot))
+
+    await bot.delete_webhook(drop_pending_updates=True)
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
