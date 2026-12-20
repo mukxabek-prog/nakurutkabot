@@ -24,7 +24,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 MONGO_URI = os.getenv("MONGO_URI")
 PORT = int(os.getenv("PORT", 10000))
 CHANNEL = os.getenv("CHANNEL", "@roblox_uzbekistan_script")
-ADMIN_CONTACT = os.getenv("ADMIN_CONTACT", "ASWT_LE").lstrip("@")  # g'oliblar bog'lanadigan admin username
+ADMIN_CONTACT = os.getenv("ADMIN_CONTACT", "ASET_LE").lstrip("@")  # g'oliblar bog'lanadigan admin username
 ADMIN_IDS = {8956093904} | {
     int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x
 }
