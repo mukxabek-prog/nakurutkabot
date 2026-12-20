@@ -15,7 +15,8 @@ from aiogram.filters import CommandStart, CommandObject, Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import Message, CallbackQuery, InlineKeyboardButton
+from aiogram.types import Message, CallbackQuery, InlineKeyboardButton, InputMediaPhoto
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 logging.basicConfig(level=logging.INFO)
@@ -24,7 +25,10 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 MONGO_URI = os.getenv("MONGO_URI")
 PORT = int(os.getenv("PORT", 10000))
 CHANNEL = os.getenv("CHANNEL", "@roblox_uzbekistan_script")
-ADMIN_CONTACT = os.getenv("ADMIN_CONTACT", "ASET_LE").lstrip("@")  # g'oliblar bog'lanadigan admin username
+ACC_CHANNEL = os.getenv("ACC_CHANNEL", "@roblox_akkaunt_savdoo")  # akkaunt e'lonlari kanali
+REQUIRED = [CHANNEL, ACC_CHANNEL]  # majburiy obuna kanallari
+WEEKLY_LIMIT = 2  # bir foydalanuvchi haftasiga nechta akkaunt e'lon bera oladi
+ADMIN_CONTACT = os.getenv("ADMIN_CONTACT", "KAZEN").lstrip("@")  # g'oliblar bog'lanadigan admin username
 ADMIN_IDS = {8956093904} | {
     int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x
 }
@@ -35,6 +39,7 @@ users = db["users"]
 posts = db["posts"]
 giveaways = db["giveaways"]
 participants = db["participants"]
+acc_posts = db["acc_posts"]
 
 
 # ---------------- Tugmalar (primary=ko'k, success=yashil, danger=qizil) ----------------
@@ -45,9 +50,13 @@ def btn(text, style=None, **kw):
 
 def main_menu(is_admin: bool):
     kb = InlineKeyboardBuilder()
-    kb.row(btn("📢 Kanalga o'tish", "success", url=f"https://t.me/{CHANNEL.lstrip('@')}"))
+    kb.row(btn("📦 Akkaunt e'lon berish", "success", callback_data="acc_start"))
+    kb.row(
+        btn("📢 Script kanali", "primary", url=f"https://t.me/{CHANNEL.lstrip('@')}"),
+        btn("🛒 Akkaunt savdo", "primary", url=f"https://t.me/{ACC_CHANNEL.lstrip('@')}"),
+    )
     if is_admin:
-        kb.row(btn("⚙️ Admin panel", "primary", callback_data="admin"))
+        kb.row(btn("⚙️ Admin panel", "danger", callback_data="admin"))
     return kb.as_markup()
 
 
@@ -82,16 +91,86 @@ def gconfirm_kb():
     return kb.as_markup()
 
 
-def sub_kb(post_id: str):
+def sub_kb(check_data: str):
     kb = InlineKeyboardBuilder()
-    kb.row(btn("📢 Kanalga obuna bo'lish", "primary", url=f"https://t.me/{CHANNEL.lstrip('@')}"))
-    kb.row(btn("✅ Tekshirish", "success", callback_data=f"check:{post_id}"))
+    for ch in REQUIRED:
+        kb.row(btn(f"📢 {ch}", "primary", url=f"https://t.me/{ch.lstrip('@')}"))
+    kb.row(btn("✅ Tekshirish", "success", callback_data=check_data))
     return kb.as_markup()
 
 
 def join_kb(gid: str, count: int):
     kb = InlineKeyboardBuilder()
     kb.row(btn(f"🎁 Qatnashish ({count})", "success", callback_data=f"join:{gid}"))
+    return kb.as_markup()
+
+
+# --- Akkaunt e'lon berish tugmalari ---
+
+GAMES = {
+    "blox": "🍎 Blox Fruit",
+    "egg": "🥚 Steal an Egg",
+    "brain": "🧠 Steal a Brainrot",
+    "forest": "🌲 99 Nights in the Forest",
+}
+
+
+def back_kb(editing: bool = False):
+    kb = InlineKeyboardBuilder()
+    if editing:
+        kb.row(btn("⬅️ Orqaga", "danger", callback_data="ae_back"))
+    else:
+        kb.row(btn("❌ Bekor qilish", "danger", callback_data="acc_cancel"))
+    return kb.as_markup()
+
+
+def photos_kb(editing: bool = False):
+    kb = InlineKeyboardBuilder()
+    kb.row(btn("✅ Yuborish", "success", callback_data="ap_done"))
+    kb.row(btn("🗑 Rasmlarni tozalash", "primary", callback_data="ap_clear"))
+    kb.row(btn("⬅️ Orqaga" if editing else "❌ Bekor qilish", "danger",
+               callback_data="ae_back" if editing else "acc_cancel"))
+    return kb.as_markup()
+
+
+def games_kb(sel, editing: bool = False):
+    kb = InlineKeyboardBuilder()
+    for key, name in GAMES.items():
+        on = key in sel
+        kb.row(btn(("✅ " if on else "") + name, "success" if on else "primary",
+                   callback_data=f"ag:{key}"))
+    all_on = len(sel) == len(GAMES)
+    kb.row(btn("❎ Tanlovni tozalash" if all_on else "🎯 Hammasini tanlash", "primary",
+               callback_data="ag_all"))
+    kb.row(btn("✅ Yuborish", "success", callback_data="ag_done"))
+    kb.row(btn("⬅️ Orqaga" if editing else "❌ Bekor qilish", "danger",
+               callback_data="ae_back" if editing else "acc_cancel"))
+    return kb.as_markup()
+
+
+def acc_confirm_kb():
+    kb = InlineKeyboardBuilder()
+    kb.row(btn("✅ Joylash", "success", callback_data="acc_publish"))
+    kb.row(btn("✏️ Tahrirlash", "primary", callback_data="acc_edit"))
+    kb.row(btn("❌ Bekor qilish", "danger", callback_data="acc_cancel"))
+    return kb.as_markup()
+
+
+def acc_edit_kb():
+    kb = InlineKeyboardBuilder()
+    kb.row(btn("🖼 Rasmlar", "primary", callback_data="ae:photos"),
+           btn("🎮 O'yin", "primary", callback_data="ae:games"))
+    kb.row(btn("📝 Ma'lumot", "primary", callback_data="ae:info"),
+           btn("💰 Narx", "primary", callback_data="ae:price"))
+    kb.row(btn("⬅️ Orqaga", "danger", callback_data="ae:back"))
+    return kb.as_markup()
+
+
+def acc_home_kb(post_url: str = None):
+    kb = InlineKeyboardBuilder()
+    if post_url:
+        kb.row(btn("📢 E'lonni ko'rish", "success", url=post_url))
+    kb.row(btn("🏠 Bosh menyu", "primary", callback_data="acc_home"))
     return kb.as_markup()
 
 
@@ -116,15 +195,27 @@ class Broadcast(StatesGroup):
     msg = State()
 
 
+class AccPost(StatesGroup):
+    photos = State()
+    games = State()
+    info = State()
+    price = State()
+    confirm = State()
+
+
 # ---------------- Yordamchi funksiyalar ----------------
 
 async def is_subscribed(bot: Bot, user_id: int) -> bool:
-    try:
-        m = await bot.get_chat_member(CHANNEL, user_id)
-        return m.status in ("member", "administrator", "creator")
-    except Exception as e:
-        logging.error(f"Obunani tekshirishda xato: {e}")
-        return False
+    """Barcha majburiy kanallarga obuna bo'lganmi."""
+    for ch in REQUIRED:
+        try:
+            m = await bot.get_chat_member(ch, user_id)
+            if m.status not in ("member", "administrator", "creator"):
+                return False
+        except Exception as e:
+            logging.error(f"Obunani tekshirishda xato ({ch}): {e}")
+            return False
+    return True
 
 
 async def send_secret(bot: Bot, chat_id: int, post_id: str):
@@ -281,15 +372,16 @@ async def start(message: Message, command: CommandObject, bot: Bot, state: FSMCo
             await send_secret(bot, message.chat.id, post_id)
         else:
             await message.answer(
-                "⚠️ Scriptni olish uchun avval kanalimizga obuna bo'ling, "
+                "⚠️ Scriptni olish uchun avval quyidagi kanallarga obuna bo'ling, "
                 "so'ng «Tekshirish» tugmasini bosing.",
-                reply_markup=sub_kb(post_id),
+                reply_markup=sub_kb(f"check:{post_id}"),
             )
         return
 
     await message.answer(
-        f"Salom, {u.full_name}! 👋\nScript olish uchun kanaldagi postlardagi "
-        f"«Script olish» tugmasini bosing.",
+        f"Salom, {html.escape(u.full_name)}! 👋\n\n"
+        "🔑 Script olish uchun kanaldagi postlardagi «Script olish» tugmasini bosing.\n"
+        "📦 Akkaunt sotmoqchi bo'lsangiz, «Akkaunt e'lon berish» tugmasini bosing.",
         reply_markup=main_menu(u.id in ADMIN_IDS),
     )
 
@@ -332,7 +424,9 @@ async def join_giveaway(call: CallbackQuery, bot: Bot):
     u = call.from_user
     if not await is_subscribed(bot, u.id):
         await call.answer(
-            "❌ Qatnashish uchun avval kanalimizga obuna bo'ling!", show_alert=True
+            "❌ Qatnashish uchun avval ikkala kanalga ham obuna bo'ling:\n"
+            + "\n".join(REQUIRED),
+            show_alert=True,
         )
         return
 
@@ -394,11 +488,13 @@ async def stats(call: CallbackQuery):
     total_posts = await posts.count_documents({})
     total_give = await giveaways.count_documents({})
     active_give = await giveaways.count_documents({"status": "active"})
+    total_acc = await acc_posts.count_documents({})
     await call.message.edit_text(
         "📊 Statistika\n\n"
         f"👥 Foydalanuvchilar: {total_users}\n"
         f"📝 Postlar: {total_posts}\n"
-        f"🎁 Konkurslar: {total_give} (faol: {active_give})",
+        f"🎁 Konkurslar: {total_give} (faol: {active_give})\n"
+        f"📦 Akkaunt e'lonlari: {total_acc}",
         reply_markup=admin_menu(),
     )
     await call.answer()
@@ -690,6 +786,478 @@ async def broadcast_send(message: Message, state: FSMContext, bot: Bot):
     await status.edit_text(f"✅ Yuborildi: {ok}\n❌ Yetib bormadi: {fail}", reply_markup=admin_menu())
 
 
+# ---------------- Akkaunt e'lon berish ----------------
+
+acc_router = Router()
+photo_locks: dict = {}
+
+GAMES_PROMPT = (
+    "🎮 <b>2-qadam:</b> Qaysi o'yin uchun akkaunt?\n\n"
+    "Bittasini, bir nechtasini yoki hammasini tanlashingiz mumkin. "
+    "Tanlab bo'lgach «✅ Yuborish» tugmasini bosing."
+)
+INFO_PROMPT = (
+    "📝 <b>3-qadam:</b> Akkaunt haqida ma'lumot yozing.\n\n"
+    "Level, meva/itemlar, gamepass, qo'shimcha narsalar va h.k. (ko'pi bilan 500 belgi).\n\n"
+    "Masalan: <i>Level 2450, Dragon, Leopard, God Human, 2 ta gamepass</i>"
+)
+PRICE_PROMPT = (
+    "💰 <b>4-qadam:</b> Akkaunt narxini yozing.\n\n"
+    "Masalan: <i>150 000 so'm</i> yoki <i>12$</i>"
+)
+
+
+def get_lock(uid: int) -> asyncio.Lock:
+    return photo_locks.setdefault(uid, asyncio.Lock())
+
+
+async def safe_edit(msg: Message, text: str, kb=None):
+    try:
+        await msg.edit_text(text, reply_markup=kb)
+    except TelegramBadRequest:
+        try:
+            await msg.delete()
+        except Exception:
+            pass
+        await msg.answer(text, reply_markup=kb)
+
+
+async def acc_limit(uid: int):
+    """(ruxsat bormi, keyingi e'lon vaqti). Adminlarga limit yo'q."""
+    if uid in ADMIN_IDS:
+        return True, None
+    since = datetime.utcnow() - timedelta(days=7)
+    docs = await acc_posts.find(
+        {"uid": uid, "created": {"$gte": since}}
+    ).sort("created", 1).to_list(None)
+    if len(docs) < WEEKLY_LIMIT:
+        return True, None
+    return False, docs[len(docs) - WEEKLY_LIMIT]["created"] + timedelta(days=7)
+
+
+def acc_caption(d: dict) -> str:
+    games = " • ".join(GAMES[k] for k in GAMES if k in d["games"])
+    if d.get("seller_username"):
+        seller = f"@{d['seller_username']}"
+    else:
+        seller = f'<a href="tg://user?id={d["seller_id"]}">{html.escape(d["seller_name"][:40], quote=False)}</a>'
+    return (
+        "🔥 <b>AKKAUNT SOTILADI</b> 🔥\n\n"
+        f"🎮 <b>O'yin:</b> {games}\n\n"
+        f"📋 <b>Ma'lumot:</b>\n{html.escape(d['info'], quote=False)}\n\n"
+        f"💰 <b>Narxi:</b> {html.escape(d['price'], quote=False)}\n\n"
+        f"👤 <b>Sotuvchi:</b> {seller}\n\n"
+        "⚠️ <b>DIQQAT!</b> Adminsiz savdo qilmang! "
+        "Aldanib qolsangiz, admin aybdor emas. 🙏\n"
+        f"👮 <b>Admin:</b> @{ADMIN_CONTACT}"
+    )
+
+
+async def send_acc_post(bot: Bot, chat_id, d: dict) -> int:
+    """E'lonni yuboradi va birinchi xabar ID'sini qaytaradi."""
+    caption = acc_caption(d)
+    photos = d["photos"]
+    if len(photos) == 1:
+        m = await bot.send_photo(chat_id, photos[0], caption=caption, parse_mode="HTML")
+        return m.message_id
+    media = [
+        InputMediaPhoto(
+            media=fid,
+            caption=caption if i == 0 else None,
+            parse_mode="HTML" if i == 0 else None,
+        )
+        for i, fid in enumerate(photos)
+    ]
+    msgs = await bot.send_media_group(chat_id, media)
+    return msgs[0].message_id
+
+
+async def show_preview(bot: Bot, chat_id: int, state: FSMContext):
+    data = await state.get_data()
+    await state.update_data(editing=False)
+    await state.set_state(AccPost.confirm)
+    await send_acc_post(bot, chat_id, data)
+    await bot.send_message(
+        chat_id,
+        "👆 E'loningiz kanalda shunday ko'rinadi.\n\n"
+        "Hammasi to'g'rimi? «Joylash» yoki «Tahrirlash» ni bosing.",
+        reply_markup=acc_confirm_kb(),
+    )
+
+
+async def begin_acc(call: CallbackQuery, state: FSMContext):
+    u = call.from_user
+    ok, nxt = await acc_limit(u.id)
+    if not ok:
+        await safe_edit(
+            call.message,
+            f"⛔ Haftalik limit tugadi.\n\nHar haftada {WEEKLY_LIMIT} tadan ortiq e'lon "
+            f"berib bo'lmaydi.\n⏰ Keyingi e'lonni <b>{fmt_time(nxt)}</b> dan keyin "
+            "(Toshkent vaqti) bera olasiz.",
+            acc_home_kb(),
+        )
+        return
+    await state.clear()
+    await state.set_state(AccPost.photos)
+    await state.update_data(
+        photos=[], pmids=[], games=[], editing=False, replace=False, status_id=None,
+        seller_id=u.id, seller_name=u.full_name, seller_username=u.username,
+    )
+    note = ""
+    if not u.username:
+        note = (
+            "\n\n⚠️ Sizda username yo'q. Xaridorlar sizga yozishi oson bo'lishi uchun "
+            "Telegram sozlamalaridan username qo'yishni tavsiya qilamiz."
+        )
+    await safe_edit(
+        call.message,
+        "📸 <b>1-qadam:</b> Akkaunt rasmlarini yuboring.\n\n"
+        "Kamida 1 ta, ko'pi bilan 5 ta rasm. Albom qilib yoki birma-bir yuborishingiz mumkin. "
+        "Hammasini yuborgach «✅ Yuborish» tugmasini bosing." + note,
+        back_kb(),
+    )
+
+
+@acc_router.callback_query(F.data == "acc_start")
+async def acc_start(call: CallbackQuery, state: FSMContext, bot: Bot):
+    if not await is_subscribed(bot, call.from_user.id):
+        await safe_edit(
+            call.message,
+            "⚠️ E'lon berish uchun avval quyidagi kanallarga obuna bo'ling, "
+            "so'ng «Tekshirish» tugmasini bosing.",
+            sub_kb("chk_acc"),
+        )
+        await call.answer()
+        return
+    await begin_acc(call, state)
+    await call.answer()
+
+
+@acc_router.callback_query(F.data == "chk_acc")
+async def chk_acc(call: CallbackQuery, state: FSMContext, bot: Bot):
+    if not await is_subscribed(bot, call.from_user.id):
+        await call.answer("❌ Siz hali ikkala kanalga ham obuna bo'lmadingiz!", show_alert=True)
+        return
+    await begin_acc(call, state)
+    await call.answer()
+
+
+@acc_router.callback_query(F.data.in_({"acc_cancel", "acc_home"}))
+async def acc_cancel(call: CallbackQuery, state: FSMContext):
+    cancelled = call.data == "acc_cancel"
+    await state.clear()
+    try:
+        await call.message.delete()
+    except Exception:
+        pass
+    await call.message.answer(
+        "❌ Bekor qilindi." if cancelled else "Bosh menyu:",
+        reply_markup=main_menu(call.from_user.id in ADMIN_IDS),
+    )
+    await call.answer()
+
+
+# --- 1-qadam: rasmlar ---
+
+def photos_text(n: int) -> str:
+    if n >= 5:
+        return "📸 Qabul qilindi: <b>5/5</b> (maksimum)\n\nRasm limiti to'ldi. «✅ Yuborish» ni bosing."
+    return (
+        f"📸 Qabul qilindi: <b>{n}/5</b>\n\n"
+        "Yana rasm yuborishingiz mumkin yoki «✅ Yuborish» tugmasini bosing."
+    )
+
+
+@acc_router.message(AccPost.photos, F.photo)
+async def acc_photo(message: Message, state: FSMContext, bot: Bot):
+    async with get_lock(message.from_user.id):
+        data = await state.get_data()
+        photos = list(data.get("photos", []))
+        mids = list(data.get("pmids", []))
+        if data.get("replace"):
+            photos, mids = [], []
+        if len(photos) >= 5:
+            return
+        photos.append(message.photo[-1].file_id)
+        mids.append(message.message_id)
+        # albomdagi rasmlar tartibi buzilmasligi uchun xabar ID bo'yicha saralaymiz
+        pairs = sorted(zip(mids, photos))
+        mids = [m for m, _ in pairs]
+        photos = [p for _, p in pairs]
+        old = data.get("status_id")
+        if old:
+            try:
+                await bot.delete_message(message.chat.id, old)
+            except Exception:
+                pass
+        sent = await message.answer(
+            photos_text(len(photos)), reply_markup=photos_kb(bool(data.get("editing")))
+        )
+        await state.update_data(photos=photos, pmids=mids, status_id=sent.message_id, replace=False)
+
+
+@acc_router.message(AccPost.photos)
+async def acc_bad_photo(message: Message, state: FSMContext):
+    data = await state.get_data()
+    await message.answer(
+        "❗ Iltimos, rasm yuboring (fayl emas, oddiy rasm sifatida).",
+        reply_markup=back_kb(bool(data.get("editing"))),
+    )
+
+
+@acc_router.callback_query(AccPost.photos, F.data == "ap_clear")
+async def ap_clear(call: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    await state.update_data(photos=[], pmids=[], status_id=None, replace=False)
+    await safe_edit(
+        call.message,
+        "🗑 Rasmlar tozalandi. Rasmlarni qaytadan yuboring (1–5 ta).",
+        back_kb(bool(data.get("editing"))),
+    )
+    await call.answer()
+
+
+@acc_router.callback_query(AccPost.photos, F.data == "ap_done")
+async def ap_done(call: CallbackQuery, state: FSMContext, bot: Bot):
+    async with get_lock(call.from_user.id):
+        data = await state.get_data()
+    if not data.get("photos") or data.get("replace"):
+        await call.answer("❗ Avval kamida 1 ta rasm yuboring.", show_alert=True)
+        return
+    if data.get("editing"):
+        try:
+            await call.message.delete()
+        except Exception:
+            pass
+        await show_preview(bot, call.message.chat.id, state)
+    else:
+        await state.set_state(AccPost.games)
+        await safe_edit(call.message, GAMES_PROMPT, games_kb(data.get("games", [])))
+    await call.answer()
+
+
+# --- 2-qadam: o'yin ---
+
+@acc_router.callback_query(AccPost.games, F.data.startswith("ag:"))
+async def ag_toggle(call: CallbackQuery, state: FSMContext):
+    key = call.data.split(":", 1)[1]
+    if key not in GAMES:
+        await call.answer()
+        return
+    data = await state.get_data()
+    sel = list(data.get("games", []))
+    if key in sel:
+        sel.remove(key)
+    else:
+        sel.append(key)
+    await state.update_data(games=sel)
+    await call.message.edit_reply_markup(reply_markup=games_kb(sel, bool(data.get("editing"))))
+    await call.answer()
+
+
+@acc_router.callback_query(AccPost.games, F.data == "ag_all")
+async def ag_all(call: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    sel = [] if len(data.get("games", [])) == len(GAMES) else list(GAMES)
+    await state.update_data(games=sel)
+    await call.message.edit_reply_markup(reply_markup=games_kb(sel, bool(data.get("editing"))))
+    await call.answer()
+
+
+@acc_router.callback_query(AccPost.games, F.data == "ag_done")
+async def ag_done(call: CallbackQuery, state: FSMContext, bot: Bot):
+    data = await state.get_data()
+    if not data.get("games"):
+        await call.answer("❗ Kamida bitta o'yinni tanlang.", show_alert=True)
+        return
+    if data.get("editing"):
+        try:
+            await call.message.delete()
+        except Exception:
+            pass
+        await show_preview(bot, call.message.chat.id, state)
+    else:
+        await state.set_state(AccPost.info)
+        await safe_edit(call.message, INFO_PROMPT, back_kb())
+    await call.answer()
+
+
+# --- 3-qadam: ma'lumot ---
+
+@acc_router.message(AccPost.info, F.text, ~F.text.startswith("/"))
+async def acc_info(message: Message, state: FSMContext, bot: Bot):
+    t = message.text.strip()
+    if len(t) < 3:
+        await message.answer("❗ Ma'lumot juda qisqa. Batafsilroq yozing.")
+        return
+    if len(t) > 500:
+        await message.answer(f"❗ Matn juda uzun ({len(t)} belgi). 500 belgidan oshmasin, qisqartiring.")
+        return
+    await state.update_data(info=t)
+    data = await state.get_data()
+    if data.get("editing"):
+        await show_preview(bot, message.chat.id, state)
+    else:
+        await state.set_state(AccPost.price)
+        await message.answer(PRICE_PROMPT, reply_markup=back_kb())
+
+
+@acc_router.message(AccPost.info)
+async def acc_info_bad(message: Message, state: FSMContext):
+    data = await state.get_data()
+    await message.answer("❗ Iltimos, matn yuboring.", reply_markup=back_kb(bool(data.get("editing"))))
+
+
+# --- 4-qadam: narx ---
+
+@acc_router.message(AccPost.price, F.text, ~F.text.startswith("/"))
+async def acc_price(message: Message, state: FSMContext, bot: Bot):
+    t = message.text.strip()
+    if len(t) > 50:
+        await message.answer("❗ Narx juda uzun. 50 belgidan oshmasin.")
+        return
+    await state.update_data(price=t)
+    await show_preview(bot, message.chat.id, state)
+
+
+@acc_router.message(AccPost.price)
+async def acc_price_bad(message: Message, state: FSMContext):
+    data = await state.get_data()
+    await message.answer("❗ Iltimos, narxni matn bilan yuboring.", reply_markup=back_kb(bool(data.get("editing"))))
+
+
+# --- Tahrirlash ---
+
+@acc_router.callback_query(AccPost.confirm, F.data == "acc_edit")
+async def acc_edit(call: CallbackQuery):
+    await call.message.edit_reply_markup(reply_markup=acc_edit_kb())
+    await call.answer()
+
+
+@acc_router.callback_query(AccPost.confirm, F.data.startswith("ae:"))
+async def ae_choose(call: CallbackQuery, state: FSMContext):
+    what = call.data.split(":", 1)[1]
+    data = await state.get_data()
+    if what == "back":
+        await call.message.edit_reply_markup(reply_markup=acc_confirm_kb())
+    elif what == "photos":
+        await state.update_data(editing=True, replace=True, status_id=None)
+        await state.set_state(AccPost.photos)
+        await safe_edit(
+            call.message,
+            "🖼 Yangi rasmlarni yuboring (1–5 ta). Eski rasmlar yangilari bilan almashtiriladi.",
+            back_kb(True),
+        )
+    elif what == "games":
+        await state.update_data(editing=True)
+        await state.set_state(AccPost.games)
+        await safe_edit(call.message, GAMES_PROMPT, games_kb(data.get("games", []), True))
+    elif what == "info":
+        await state.update_data(editing=True)
+        await state.set_state(AccPost.info)
+        await safe_edit(call.message, INFO_PROMPT, back_kb(True))
+    elif what == "price":
+        await state.update_data(editing=True)
+        await state.set_state(AccPost.price)
+        await safe_edit(call.message, PRICE_PROMPT, back_kb(True))
+    await call.answer()
+
+
+@acc_router.callback_query(F.data == "ae_back")
+async def ae_back(call: CallbackQuery, state: FSMContext, bot: Bot):
+    data = await state.get_data()
+    if not (data.get("photos") and data.get("price") and data.get("info") and data.get("games")):
+        await call.answer("⌛ Sessiya tugagan. /start bosib qaytadan boshlang.", show_alert=True)
+        return
+    try:
+        await call.message.delete()
+    except Exception:
+        pass
+    await show_preview(bot, call.message.chat.id, state)
+    await call.answer()
+
+
+# --- Joylash ---
+
+@acc_router.callback_query(AccPost.confirm, F.data == "acc_publish")
+async def acc_publish(call: CallbackQuery, state: FSMContext, bot: Bot):
+    data = await state.get_data()
+    uid = call.from_user.id
+
+    ok, nxt = await acc_limit(uid)
+    if not ok:
+        await state.clear()
+        await safe_edit(
+            call.message,
+            f"⛔ Haftalik limit tugadi. Keyingi e'lon: <b>{fmt_time(nxt)}</b> (Toshkent vaqti).",
+            acc_home_kb(),
+        )
+        await call.answer()
+        return
+
+    await state.clear()  # ikki marta bosilib ketmasligi uchun
+    try:
+        first_id = await send_acc_post(bot, ACC_CHANNEL, data)
+    except Exception as e:
+        logging.error(f"Akkaunt e'lonini joylashda xato: {e}")
+        await state.set_state(AccPost.confirm)
+        await state.set_data(data)
+        for admin_id in ADMIN_IDS:
+            try:
+                await bot.send_message(
+                    admin_id,
+                    f"⚠️ Akkaunt e'lonini kanalga joylab bo'lmadi: {html.escape(str(e))}\n"
+                    f"Bot {ACC_CHANNEL} kanalida ADMIN ekanligini tekshiring.",
+                )
+            except Exception:
+                pass
+        await call.message.answer(
+            "❌ E'lonni joylab bo'lmadi. Birozdan keyin qayta urinib ko'ring "
+            "yoki admin bilan bog'laning."
+        )
+        await call.answer()
+        return
+
+    await acc_posts.insert_one({
+        "uid": uid,
+        "created": datetime.utcnow(),
+        "channel_msg_id": first_id,
+        "games": data["games"],
+        "price": data["price"],
+    })
+    link = f"https://t.me/{ACC_CHANNEL.lstrip('@')}/{first_id}"
+
+    if uid in ADMIN_IDS:
+        left_text = ""
+    else:
+        since = datetime.utcnow() - timedelta(days=7)
+        used = await acc_posts.count_documents({"uid": uid, "created": {"$gte": since}})
+        left_text = f"\n\n📊 Shu hafta qolgan e'lonlar: <b>{max(WEEKLY_LIMIT - used, 0)}</b>"
+
+    await safe_edit(
+        call.message,
+        "✅ <b>E'loningiz kanalga joylandi!</b>" + left_text,
+        acc_home_kb(link),
+    )
+    await call.answer()
+
+    # Adminlarga xabar
+    who = f"@{call.from_user.username}" if call.from_user.username else html.escape(call.from_user.full_name)
+    for admin_id in ADMIN_IDS:
+        if admin_id == uid:
+            continue
+        try:
+            await bot.send_message(admin_id, f"📦 Yangi akkaunt e'loni: {who}\n{link}")
+        except Exception:
+            pass
+
+
+# Sessiya tugab qolgan (bot qayta ishga tushgan) holatlar uchun
+@acc_router.callback_query(F.data.startswith(("ap_", "ag:", "ag_", "ae:", "ae_", "acc_")))
+async def acc_stale(call: CallbackQuery):
+    await call.answer("⌛ Sessiya tugagan. /start bosib qaytadan boshlang.", show_alert=True)
+
+
 # ---------------- Web server (Render uchun) va ishga tushirish ----------------
 
 async def health(request):
@@ -721,9 +1289,11 @@ async def main():
     dp = Dispatcher(storage=MemoryStorage())
     dp.include_router(admin_router)
     dp.include_router(user_router)
+    dp.include_router(acc_router)
 
     # Bir odam bir konkursda faqat bir marta qatnashishi uchun
     await participants.create_index([("gid", 1), ("uid", 1)], unique=True)
+    await acc_posts.create_index([("uid", 1), ("created", -1)])
 
     app = web.Application()
     app.router.add_get("/", health)
