@@ -28,7 +28,7 @@ CHANNEL = os.getenv("CHANNEL", "@roblox_uzbekistan_script")
 ACC_CHANNEL = os.getenv("ACC_CHANNEL", "@roblox_akkaunt_savdoo")  # akkaunt e'lonlari kanali
 REQUIRED = [CHANNEL, ACC_CHANNEL]  # majburiy obuna kanallari
 WEEKLY_LIMIT = 2  # bir foydalanuvchi haftasiga nechta akkaunt e'lon bera oladi
-ADMIN_CONTACT = os.getenv("ADMIN_CONTACT", "KAZEN").lstrip("@")  # g'oliblar bog'lanadigan admin username
+ADMIN_CONTACT = os.getenv("ADMIN_CONTACT", "ASET_LE").lstrip("@")  # g'oliblar bog'lanadigan admin username
 ADMIN_IDS = {8956093904} | {
     int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x
 }
