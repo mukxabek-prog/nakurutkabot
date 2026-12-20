@@ -5,7 +5,7 @@ import asyncio
 import logging
 from datetime import datetime, timedelta
 
-from aiohttp import web
+from aiohttp import web, ClientSession, ClientTimeout
 from bson import ObjectId
 from bson.errors import InvalidId
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -696,6 +696,23 @@ async def health(request):
     return web.Response(text="OK")
 
 
+async def keep_alive():
+    """Render uxlab qolmasligi uchun har 4 daqiqada o'z manziliga so'rov yuboradi."""
+    url = os.getenv("RENDER_EXTERNAL_URL") or os.getenv("SELF_URL")
+    if not url:
+        logging.warning("RENDER_EXTERNAL_URL topilmadi, keep-alive o'chiq.")
+        return
+    await asyncio.sleep(30)  # server to'liq ishga tushishini kutamiz
+    while True:
+        try:
+            async with ClientSession(timeout=ClientTimeout(total=20)) as s:
+                async with s.get(url) as r:
+                    logging.info(f"Keep-alive: {r.status}")
+        except Exception as e:
+            logging.warning(f"Keep-alive xatosi: {e}")
+        await asyncio.sleep(4 * 60)
+
+
 async def main():
     from aiogram.client.default import DefaultBotProperties
     from aiogram.enums import ParseMode
@@ -714,7 +731,10 @@ async def main():
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", PORT).start()
 
-    asyncio.create_task(giveaway_watcher(bot))
+    tasks = [
+        asyncio.create_task(giveaway_watcher(bot)),
+        asyncio.create_task(keep_alive()),
+    ]
 
     await bot.delete_webhook(drop_pending_updates=True)
     await dp.start_polling(bot)
