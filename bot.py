@@ -56,10 +56,6 @@ def btn(text, style=None, **kw):
 def main_menu(is_admin: bool):
     kb = InlineKeyboardBuilder()
     kb.row(btn("📦 Akkaunt e'lon berish", "success", callback_data="acc_start"))
-    kb.row(
-        btn("📢 Script kanali", "primary", url=f"https://t.me/{CHANNEL.lstrip('@')}"),
-        btn("🛒 Akkaunt savdo", "primary", url=f"https://t.me/{ACC_CHANNEL.lstrip('@')}"),
-    )
     if is_admin:
         kb.row(btn("⚙️ Admin panel", "danger", callback_data="admin"))
     return kb.as_markup()
@@ -390,7 +386,7 @@ async def start(message: Message, command: CommandObject, bot: Bot, state: FSMCo
             )
         return
 
-    # Pastdagi alohida panel (oddiy, rangsiz tugmalar) + inline menyu
+    # Pastdagi alohida panel (rangli tugmalar) + inline menyu
     await message.answer(
         f"Salom, {html.escape(u.full_name)}! 👋\n\n"
         "🔑 Script olish uchun kanaldagi postlardagi «Script olish» tugmasini bosing.\n"
@@ -1074,19 +1070,35 @@ async def c_del_yes(call: CallbackQuery):
     await call.answer()
 
 
-# --- Oddiy foydalanuvchilar uchun: pastdagi alohida panel (rangsiz tugmalar) ---
+# --- Oddiy foydalanuvchilar uchun: pastdagi alohida panel (rangli tugmalar) ---
 
 BTN_APK = "📲 Delta APK"
 BTN_VIDEO = "🎬 Chit o'rnatish"
+BTN_SCRIPT = "📢 Script kanali"
+BTN_SAVDO = "🛒 Akkaunt savdo"
 
 
 def bottom_panel():
-    """Chat pastidagi doimiy panel (inline tugmalarning ranglariga tegmaydi)."""
+    """Chat pastidagi doimiy rangli panel."""
     return ReplyKeyboardMarkup(
-        keyboard=[[KeyboardButton(text=BTN_APK), KeyboardButton(text=BTN_VIDEO)]],
+        keyboard=[
+            [KeyboardButton(text=BTN_APK, style="primary"),      # ko'k
+             KeyboardButton(text=BTN_VIDEO, style="success")],   # yashil
+            [KeyboardButton(text=BTN_SCRIPT, style="danger"),    # qizil
+             KeyboardButton(text=BTN_SAVDO, style="primary")],   # ko'k
+        ],
         resize_keyboard=True,
         is_persistent=True,
     )
+
+
+@user_router.message(F.text.in_({BTN_SCRIPT, BTN_SAVDO}))
+async def show_channel(message: Message, state: FSMContext):
+    await state.clear()
+    channel = CHANNEL if message.text == BTN_SCRIPT else ACC_CHANNEL
+    kb = InlineKeyboardBuilder()
+    kb.row(btn(message.text, "primary", url=f"https://t.me/{channel.lstrip('@')}"))
+    await message.answer("👇 Kanalga o'tish uchun bosing:", reply_markup=kb.as_markup())
 
 
 @user_router.message(F.text.in_({BTN_APK, BTN_VIDEO}))
