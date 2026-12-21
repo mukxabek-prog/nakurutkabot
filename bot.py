@@ -15,8 +15,12 @@ from aiogram.filters import CommandStart, CommandObject, Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import Message, CallbackQuery, InlineKeyboardButton, InputMediaPhoto
+from aiogram.types import (
+    Message, CallbackQuery, InlineKeyboardButton, InputMediaPhoto,
+    ReplyKeyboardMarkup, KeyboardButton,
+)
 from aiogram.exceptions import TelegramBadRequest
+from aiogram.dispatcher.event.bases import SkipHandler
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 logging.basicConfig(level=logging.INFO)
@@ -40,6 +44,7 @@ posts = db["posts"]
 giveaways = db["giveaways"]
 participants = db["participants"]
 acc_posts = db["acc_posts"]
+content = db["content"]  # admin qo'shgan APK va video (har biri bitta hujjat: _id = "apk" / "video")
 
 
 # ---------------- Tugmalar (primary=ko'k, success=yashil, danger=qizil) ----------------
@@ -65,6 +70,8 @@ def admin_menu():
     kb.row(btn("📝 Kanalga post joylash", "success", callback_data="newpost"))
     kb.row(btn("🎁 Konkurs yaratish", "success", callback_data="newgive"))
     kb.row(btn("🏆 Faol konkurslar", "primary", callback_data="glist"))
+    kb.row(btn("📲 APK boshqaruvi", "success", callback_data="cm:apk"))
+    kb.row(btn("🎬 Video boshqaruvi", "success", callback_data="cm:video"))
     kb.row(btn("📊 Statistika", "primary", callback_data="stats"))
     kb.row(btn("📨 Hammaga xabar yuborish", "primary", callback_data="broadcast"))
     kb.row(btn("⬅️ Orqaga", "danger", callback_data="home"))
@@ -193,6 +200,11 @@ class NewGiveaway(StatesGroup):
 
 class Broadcast(StatesGroup):
     msg = State()
+
+
+class ContentFlow(StatesGroup):
+    file = State()
+    text = State()
 
 
 class AccPost(StatesGroup):
@@ -378,12 +390,15 @@ async def start(message: Message, command: CommandObject, bot: Bot, state: FSMCo
             )
         return
 
+    # Pastdagi alohida panel (oddiy, rangsiz tugmalar) + inline menyu
     await message.answer(
         f"Salom, {html.escape(u.full_name)}! 👋\n\n"
         "🔑 Script olish uchun kanaldagi postlardagi «Script olish» tugmasini bosing.\n"
-        "📦 Akkaunt sotmoqchi bo'lsangiz, «Akkaunt e'lon berish» tugmasini bosing.",
-        reply_markup=main_menu(u.id in ADMIN_IDS),
+        "📦 Akkaunt sotmoqchi bo'lsangiz, «Akkaunt e'lon berish» tugmasini bosing.\n"
+        "📲 Delta APK va 🎬 chit o'rnatish videosi pastdagi panelda.",
+        reply_markup=bottom_panel(),
     )
+    await message.answer("👇 Bo'limni tanlang:", reply_markup=main_menu(u.id in ADMIN_IDS))
 
 
 @user_router.callback_query(F.data.startswith("check:"))
@@ -474,7 +489,7 @@ async def admin_cmd(message: Message, state: FSMContext):
 async def admin_panel(call: CallbackQuery, state: FSMContext):
     await state.clear()
     text = "⚙️ Admin panel:"
-    if call.message.photo:
+    if not call.message.text:
         await call.message.delete()
         await call.message.answer(text, reply_markup=admin_menu())
     else:
@@ -784,6 +799,309 @@ async def broadcast_send(message: Message, state: FSMContext, bot: Bot):
             fail += 1
         await asyncio.sleep(0.05)
     await status.edit_text(f"✅ Yuborildi: {ok}\n❌ Yetib bormadi: {fail}", reply_markup=admin_menu())
+
+
+# ---------------- APK va Video bo'limlari ----------------
+# Admin panelda: yangi yuklash, yangilash (fayl yoki matn), ko'rish, o'chirish.
+# Oddiy menyuda: «Delta APK» va «Chit o'rnatish» tugmalari admin qo'shganini chiqaradi.
+
+CONTENT = {
+    "apk": {"name": "APK", "icon": "📲", "ask": "📁 <b>APK faylni</b> yuboring (fayl sifatida)."},
+    "video": {"name": "Video", "icon": "🎬", "ask": "🎥 <b>Videoni</b> yuboring."},
+}
+
+
+async def get_content(kind: str):
+    return await content.find_one({"_id": kind})
+
+
+async def send_content(bot: Bot, chat_id: int, c: dict):
+    caption = c.get("text") or None
+    if c.get("ftype") == "video":
+        await bot.send_video(chat_id, c["file_id"], caption=caption, supports_streaming=True)
+    else:
+        await bot.send_document(chat_id, c["file_id"], caption=caption)
+
+
+def content_menu_text(kind: str, c) -> str:
+    info = CONTENT[kind]
+    if c:
+        has_text = "bor" if c.get("text") else "yo'q"
+        status = (
+            "✅ Yuklangan\n"
+            f"🕒 Yangilangan: {fmt_time(c['updated'])} (Toshkent vaqti)\n"
+            f"📝 Matn: {has_text}"
+        )
+    else:
+        status = "❌ Hozircha hech narsa yuklanmagan"
+    return f"{info['icon']} <b>{info['name']} boshqaruvi</b>\n\n{status}"
+
+
+def content_menu_kb(kind: str):
+    kb = InlineKeyboardBuilder()
+    kb.row(btn("➕ Yangi yuklash", "success", callback_data=f"cu:{kind}"))
+    kb.row(btn("🔄 Yangilash", "primary", callback_data=f"cr:{kind}"))
+    kb.row(btn("👁 Ko'rish", "primary", callback_data=f"cv:{kind}"))
+    kb.row(btn("🗑 O'chirish", "danger", callback_data=f"cd:{kind}"))
+    kb.row(btn("⬅️ Orqaga", "primary", callback_data="admin"))
+    return kb.as_markup()
+
+
+def content_cancel_kb(kind: str):
+    kb = InlineKeyboardBuilder()
+    kb.row(btn("❌ Bekor qilish", "danger", callback_data=f"cm:{kind}"))
+    return kb.as_markup()
+
+
+def extract_file(kind: str, message: Message):
+    """(file_id, turi) yoki None."""
+    if kind == "apk":
+        if message.document:
+            return message.document.file_id, "document"
+    else:
+        if message.video:
+            return message.video.file_id, "video"
+        if message.document and (message.document.mime_type or "").startswith("video/"):
+            return message.document.file_id, "document"
+    return None
+
+
+async def finish_content(bot: Bot, chat_id: int, state: FSMContext, kind: str, title: str):
+    await state.clear()
+    c = await get_content(kind)
+    await bot.send_message(chat_id, f"{title}\n\n👇 Foydalanuvchilarga shunday ko'rinadi:")
+    try:
+        await send_content(bot, chat_id, c)
+    except Exception as e:
+        logging.error(f"Kontentni ko'rsatishda xato: {e}")
+        await bot.send_message(chat_id, f"⚠️ Ko'rsatib bo'lmadi: {html.escape(str(e))}")
+    await bot.send_message(chat_id, content_menu_text(kind, c), reply_markup=content_menu_kb(kind))
+
+
+@admin_router.callback_query(F.data.startswith("cm:"))
+async def c_menu(call: CallbackQuery, state: FSMContext):
+    kind = call.data.split(":", 1)[1]
+    if kind not in CONTENT:
+        await call.answer()
+        return
+    await state.clear()
+    c = await get_content(kind)
+    await safe_edit(call.message, content_menu_text(kind, c), content_menu_kb(kind))
+    await call.answer()
+
+
+# --- Yangi yuklash: fayl, keyin matn ---
+
+@admin_router.callback_query(F.data.startswith("cu:"))
+async def c_new(call: CallbackQuery, state: FSMContext):
+    kind = call.data.split(":", 1)[1]
+    if kind not in CONTENT:
+        await call.answer()
+        return
+    c = await get_content(kind)
+    warn = "\n\n⚠️ Eski fayl va matn yangisi bilan almashtiriladi." if c else ""
+    await state.clear()
+    await state.set_state(ContentFlow.file)
+    await state.update_data(kind=kind, mode="new")
+    await safe_edit(
+        call.message,
+        f"{CONTENT[kind]['icon']} <b>1-qadam:</b> {CONTENT[kind]['ask']}{warn}",
+        content_cancel_kb(kind),
+    )
+    await call.answer()
+
+
+# --- Yangilash: faqat fayl yoki faqat matn ---
+
+@admin_router.callback_query(F.data.startswith("cr:"))
+async def c_update_menu(call: CallbackQuery):
+    kind = call.data.split(":", 1)[1]
+    if kind not in CONTENT:
+        await call.answer()
+        return
+    if not await get_content(kind):
+        await call.answer("❗ Avval «Yangi yuklash» orqali qo'shing.", show_alert=True)
+        return
+    kb = InlineKeyboardBuilder()
+    kb.row(btn("📁 Faylni almashtirish", "primary", callback_data=f"crf:{kind}"))
+    kb.row(btn("📝 Matnni o'zgartirish", "primary", callback_data=f"crt:{kind}"))
+    kb.row(btn("⬅️ Orqaga", "danger", callback_data=f"cm:{kind}"))
+    await safe_edit(
+        call.message,
+        f"{CONTENT[kind]['icon']} <b>{CONTENT[kind]['name']}ni yangilash</b>\n\nNimani yangilaymiz?",
+        kb.as_markup(),
+    )
+    await call.answer()
+
+
+@admin_router.callback_query(F.data.startswith(("crf:", "crt:")))
+async def c_update_start(call: CallbackQuery, state: FSMContext):
+    what, kind = call.data.split(":", 1)
+    if kind not in CONTENT:
+        await call.answer()
+        return
+    if not await get_content(kind):
+        await call.answer("❗ Avval «Yangi yuklash» orqali qo'shing.", show_alert=True)
+        return
+    await state.clear()
+    if what == "crf":
+        await state.set_state(ContentFlow.file)
+        await state.update_data(kind=kind, mode="file")
+        text = f"{CONTENT[kind]['ask']}\n\nEski fayl almashtiriladi, matn o'zgarmaydi."
+    else:
+        await state.set_state(ContentFlow.text)
+        await state.update_data(kind=kind, mode="text")
+        text = (
+            "📝 Yangi matnni yuboring. Eski matn almashtiriladi, fayl o'zgarmaydi.\n\n"
+            "Matnni butunlay olib tashlash uchun <code>-</code> yuboring."
+        )
+    await safe_edit(call.message, text, content_cancel_kb(kind))
+    await call.answer()
+
+
+# --- Fayl va matn qabul qilish ---
+
+@admin_router.message(ContentFlow.file)
+async def c_file(message: Message, state: FSMContext, bot: Bot):
+    if message.text and message.text.startswith("/"):
+        raise SkipHandler  # /start va boshqa buyruqlar o'z yo'liga o'tsin
+    data = await state.get_data()
+    kind, mode = data["kind"], data["mode"]
+    f = extract_file(kind, message)
+    if not f:
+        hint = "APK faylni fayl (document) sifatida" if kind == "apk" else "videoni"
+        await message.answer(f"❗ Iltimos, {hint} yuboring.", reply_markup=content_cancel_kb(kind))
+        return
+    file_id, ftype = f
+
+    if mode == "file":
+        await content.update_one(
+            {"_id": kind},
+            {"$set": {"file_id": file_id, "ftype": ftype, "updated": datetime.utcnow()}},
+        )
+        await finish_content(bot, message.chat.id, state, kind, "✅ Fayl almashtirildi!")
+        return
+
+    await state.update_data(file_id=file_id, ftype=ftype)
+    await state.set_state(ContentFlow.text)
+    await message.answer(
+        "📝 <b>2-qadam:</b> Endi fayl tagida chiqadigan matnni yuboring (ko'pi bilan 1000 belgi).\n\n"
+        "Matn kerak bo'lmasa <code>-</code> yuboring.",
+        reply_markup=content_cancel_kb(kind),
+    )
+
+
+@admin_router.message(ContentFlow.text)
+async def c_text(message: Message, state: FSMContext, bot: Bot):
+    if message.text and message.text.startswith("/"):
+        raise SkipHandler
+    data = await state.get_data()
+    kind, mode = data["kind"], data["mode"]
+    if not message.text:
+        await message.answer("❗ Iltimos, matn yuboring.", reply_markup=content_cancel_kb(kind))
+        return
+    if len(message.text) > 1000:
+        await message.answer(
+            f"❗ Matn juda uzun ({len(message.text)} belgi). 1000 belgidan oshmasin.",
+            reply_markup=content_cancel_kb(kind),
+        )
+        return
+    text = "" if message.text.strip() == "-" else message.html_text
+
+    if mode == "text":
+        await content.update_one(
+            {"_id": kind}, {"$set": {"text": text, "updated": datetime.utcnow()}}
+        )
+        await finish_content(bot, message.chat.id, state, kind, "✅ Matn yangilandi!")
+        return
+
+    await content.update_one(
+        {"_id": kind},
+        {"$set": {
+            "file_id": data["file_id"],
+            "ftype": data["ftype"],
+            "text": text,
+            "updated": datetime.utcnow(),
+            "by": message.from_user.id,
+        }},
+        upsert=True,
+    )
+    await finish_content(bot, message.chat.id, state, kind, "✅ Saqlandi!")
+
+
+# --- Ko'rish va o'chirish ---
+
+@admin_router.callback_query(F.data.startswith("cv:"))
+async def c_view(call: CallbackQuery, bot: Bot):
+    kind = call.data.split(":", 1)[1]
+    c = await get_content(kind) if kind in CONTENT else None
+    if not c:
+        await call.answer("❗ Hozircha hech narsa yuklanmagan.", show_alert=True)
+        return
+    await call.answer()
+    await send_content(bot, call.message.chat.id, c)
+
+
+@admin_router.callback_query(F.data.startswith("cd:"))
+async def c_del_ask(call: CallbackQuery):
+    kind = call.data.split(":", 1)[1]
+    if kind not in CONTENT or not await get_content(kind):
+        await call.answer("❗ O'chirish uchun hech narsa yo'q.", show_alert=True)
+        return
+    kb = InlineKeyboardBuilder()
+    kb.row(btn("✅ Ha, o'chirish", "success", callback_data=f"cdy:{kind}"))
+    kb.row(btn("❌ Yo'q", "danger", callback_data=f"cm:{kind}"))
+    await safe_edit(
+        call.message,
+        f"❓ {CONTENT[kind]['name']}ni o'chiramizmi? Foydalanuvchilarga ko'rinmay qoladi.",
+        kb.as_markup(),
+    )
+    await call.answer()
+
+
+@admin_router.callback_query(F.data.startswith("cdy:"))
+async def c_del_yes(call: CallbackQuery):
+    kind = call.data.split(":", 1)[1]
+    if kind not in CONTENT:
+        await call.answer()
+        return
+    await content.delete_one({"_id": kind})
+    await safe_edit(
+        call.message,
+        "🗑 O'chirildi!\n\n" + content_menu_text(kind, None),
+        content_menu_kb(kind),
+    )
+    await call.answer()
+
+
+# --- Oddiy foydalanuvchilar uchun: pastdagi alohida panel (rangsiz tugmalar) ---
+
+BTN_APK = "📲 Delta APK"
+BTN_VIDEO = "🎬 Chit o'rnatish"
+
+
+def bottom_panel():
+    """Chat pastidagi doimiy panel (inline tugmalarning ranglariga tegmaydi)."""
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text=BTN_APK), KeyboardButton(text=BTN_VIDEO)]],
+        resize_keyboard=True,
+        is_persistent=True,
+    )
+
+
+@user_router.message(F.text.in_({BTN_APK, BTN_VIDEO}))
+async def show_content(message: Message, state: FSMContext, bot: Bot):
+    await state.clear()
+    kind = "apk" if message.text == BTN_APK else "video"
+    c = await get_content(kind)
+    if not c:
+        await message.answer("📭 Hozircha bu bo'limga hech narsa qo'shilmagan.")
+        return
+    try:
+        await send_content(bot, message.chat.id, c)
+    except Exception as e:
+        logging.error(f"Kontentni yuborishda xato: {e}")
+        await message.answer("❌ Yuborib bo'lmadi. Birozdan keyin qayta urinib ko'ring.")
 
 
 # ---------------- Akkaunt e'lon berish ----------------
