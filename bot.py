@@ -3,6 +3,7 @@ import html
 import random
 import asyncio
 import logging
+from types import SimpleNamespace
 from datetime import datetime, timedelta
 
 from aiohttp import web, ClientSession, ClientTimeout
@@ -51,14 +52,6 @@ content = db["content"]  # admin qo'shgan APK va video (har biri bitta hujjat: _
 
 def btn(text, style=None, **kw):
     return InlineKeyboardButton(text=text, style=style, **kw)
-
-
-def main_menu(is_admin: bool):
-    kb = InlineKeyboardBuilder()
-    kb.row(btn("📦 Akkaunt e'lon berish", "success", callback_data="acc_start"))
-    if is_admin:
-        kb.row(btn("⚙️ Admin panel", "danger", callback_data="admin"))
-    return kb.as_markup()
 
 
 def admin_menu():
@@ -390,11 +383,10 @@ async def start(message: Message, command: CommandObject, bot: Bot, state: FSMCo
     await message.answer(
         f"Salom, {html.escape(u.full_name)}! 👋\n\n"
         "🔑 Script olish uchun kanaldagi postlardagi «Script olish» tugmasini bosing.\n"
-        "📦 Akkaunt sotmoqchi bo'lsangiz, «Akkaunt e'lon berish» tugmasini bosing.\n"
+        "📦 Akkaunt sotmoqchi bo'lsangiz, pastdagi «Akkaunt e'lon berish» tugmasini bosing.\n"
         "📲 Delta APK va 🎬 chit o'rnatish videosi pastdagi panelda.",
-        reply_markup=bottom_panel(),
+        reply_markup=bottom_panel(u.id in ADMIN_IDS),
     )
-    await message.answer("👇 Bo'limni tanlang:", reply_markup=main_menu(u.id in ADMIN_IDS))
 
 
 @user_router.callback_query(F.data.startswith("check:"))
@@ -411,9 +403,7 @@ async def check_sub(call: CallbackQuery, bot: Bot):
 @user_router.callback_query(F.data == "home")
 async def home(call: CallbackQuery, state: FSMContext):
     await state.clear()
-    await call.message.edit_text(
-        "Bosh menyu:", reply_markup=main_menu(call.from_user.id in ADMIN_IDS)
-    )
+    await call.message.edit_text("🏠 Bosh menyu: pastdagi tugmalardan birini tanlang.")
     await call.answer()
 
 
@@ -1076,23 +1066,64 @@ BTN_APK = "📲 Delta APK"
 BTN_VIDEO = "🎬 Chit o'rnatish"
 BTN_SCRIPT = "📢 Script kanali"
 BTN_SAVDO = "🛒 Akkaunt savdo"
+BTN_ROBUX = "💎 Robux olish"
+BTN_ACC = "📦 Akkaunt e'lon berish"
+BTN_ADMIN = "⚙️ Admin panel"
+
+# «Robux olish» bosilganda chiqadigan matn (o'zingiznikiga almashtiring)
+ROBUX_TEXT = "💎 Robux olish bo'limi tez orada ishga tushadi."
 
 
-def bottom_panel():
+def bottom_panel(is_admin: bool = False):
     """Chat pastidagi doimiy rangli panel."""
+    rows = [
+        [KeyboardButton(text=BTN_APK, style="primary"),      # ko'k
+         KeyboardButton(text=BTN_VIDEO, style="success")],   # yashil
+        [KeyboardButton(text=BTN_SCRIPT, style="danger"),    # qizil
+         KeyboardButton(text=BTN_SAVDO, style="primary")],   # ko'k
+        [KeyboardButton(text=BTN_ROBUX, style="success"),    # yashil
+         KeyboardButton(text=BTN_ACC, style="danger")],      # qizil
+    ]
+    if is_admin:
+        rows.append([KeyboardButton(text=BTN_ADMIN, style="primary")])  # eng pastda, yakka
     return ReplyKeyboardMarkup(
-        keyboard=[
-            [KeyboardButton(text=BTN_APK, style="primary"),      # ko'k
-             KeyboardButton(text=BTN_VIDEO, style="success")],   # yashil
-            [KeyboardButton(text=BTN_SCRIPT, style="danger"),    # qizil
-             KeyboardButton(text=BTN_SAVDO, style="primary")],   # ko'k
-        ],
+        keyboard=rows,
         resize_keyboard=True,
         is_persistent=True,
     )
 
 
-@user_router.message(F.text.in_({BTN_SCRIPT, BTN_SAVDO}))
+menu_router = Router()
+
+
+@menu_router.message(F.text == BTN_ROBUX)
+async def show_robux(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer(ROBUX_TEXT)
+
+
+@menu_router.message(F.text == BTN_ADMIN, F.from_user.id.in_(ADMIN_IDS))
+async def open_admin(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer("⚙️ Admin panel:", reply_markup=admin_menu())
+
+
+@menu_router.message(F.text == BTN_ACC)
+async def open_acc(message: Message, state: FSMContext, bot: Bot):
+    await state.clear()
+    if not await is_subscribed(bot, message.from_user.id):
+        await message.answer(
+            "⚠️ E'lon berish uchun avval quyidagi kanallarga obuna bo'ling, "
+            "so'ng «Tekshirish» tugmasini bosing.",
+            reply_markup=sub_kb("chk_acc"),
+        )
+        return
+    # begin_acc xabar yubora olishi uchun bot xabari kerak
+    msg = await message.answer("⏳")
+    await begin_acc(SimpleNamespace(message=msg, from_user=message.from_user), state)
+
+
+@menu_router.message(F.text.in_({BTN_SCRIPT, BTN_SAVDO}))
 async def show_channel(message: Message, state: FSMContext):
     await state.clear()
     channel = CHANNEL if message.text == BTN_SCRIPT else ACC_CHANNEL
@@ -1101,7 +1132,7 @@ async def show_channel(message: Message, state: FSMContext):
     await message.answer("👇 Kanalga o'tish uchun bosing:", reply_markup=kb.as_markup())
 
 
-@user_router.message(F.text.in_({BTN_APK, BTN_VIDEO}))
+@menu_router.message(F.text.in_({BTN_APK, BTN_VIDEO}))
 async def show_content(message: Message, state: FSMContext, bot: Bot):
     await state.clear()
     kind = "apk" if message.text == BTN_APK else "video"
@@ -1282,7 +1313,7 @@ async def acc_cancel(call: CallbackQuery, state: FSMContext):
         pass
     await call.message.answer(
         "❌ Bekor qilindi." if cancelled else "Bosh menyu:",
-        reply_markup=main_menu(call.from_user.id in ADMIN_IDS),
+        reply_markup=bottom_panel(call.from_user.id in ADMIN_IDS),
     )
     await call.answer()
 
@@ -1617,6 +1648,7 @@ async def main():
 
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher(storage=MemoryStorage())
+    dp.include_router(menu_router)
     dp.include_router(admin_router)
     dp.include_router(user_router)
     dp.include_router(acc_router)
