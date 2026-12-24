@@ -18,7 +18,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
     Message, CallbackQuery, InlineKeyboardButton, InputMediaPhoto,
-    ReplyKeyboardMarkup, KeyboardButton,
+    ReplyKeyboardMarkup, KeyboardButton, ChatMemberUpdated,
 )
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.dispatcher.event.bases import SkipHandler
@@ -31,7 +31,9 @@ MONGO_URI = os.getenv("MONGO_URI")
 PORT = int(os.getenv("PORT", 10000))
 CHANNEL = os.getenv("CHANNEL", "@roblox_uzbekistan_script")
 ACC_CHANNEL = os.getenv("ACC_CHANNEL", "@roblox_akkaunt_savdoo")  # akkaunt e'lonlari kanali
-REQUIRED = [CHANNEL, ACC_CHANNEL]  # majburiy obuna kanallari
+ROBUX_CHANNEL = os.getenv("ROBUX_CHANNEL", "@robux_market_uz")
+OTZIV_CHANNEL = os.getenv("OTZIV_CHANNEL", "@aset_oztivlar")  # robux isbotlari kanali
+REQUIRED = [CHANNEL, ACC_CHANNEL, ROBUX_CHANNEL]  # majburiy obuna kanallari
 WEEKLY_LIMIT = 2  # bir foydalanuvchi haftasiga nechta akkaunt e'lon bera oladi
 ADMIN_CONTACT = os.getenv("ADMIN_CONTACT", "ASET_LE").lstrip("@")  # g'oliblar bog'lanadigan admin username
 ADMIN_IDS = {8956093904} | {
@@ -46,6 +48,8 @@ giveaways = db["giveaways"]
 participants = db["participants"]
 acc_posts = db["acc_posts"]
 content = db["content"]  # admin qo'shgan APK va video (har biri bitta hujjat: _id = "apk" / "video")
+channels = db["channels"]  # bot admin bo'lgan kanallar
+otzivlar = db["otzivlar"]
 
 
 # ---------------- Tugmalar (primary=ko'k, success=yashil, danger=qizil) ----------------
@@ -59,6 +63,7 @@ def admin_menu():
     kb.row(btn("📝 Kanalga post joylash", "success", callback_data="newpost"))
     kb.row(btn("🎁 Konkurs yaratish", "success", callback_data="newgive"))
     kb.row(btn("🏆 Faol konkurslar", "primary", callback_data="glist"))
+    kb.row(btn("⭐ Oztivlar", "success", callback_data="otz"))
     kb.row(btn("📲 APK boshqaruvi", "success", callback_data="cm:apk"))
     kb.row(btn("🎬 Video boshqaruvi", "success", callback_data="cm:video"))
     kb.row(btn("📊 Statistika", "primary", callback_data="stats"))
@@ -179,7 +184,15 @@ class NewPost(StatesGroup):
     confirm = State()
 
 
+class Otziv(StatesGroup):
+    amount = State()
+    photos = State()
+    confirm = State()
+
+
 class NewGiveaway(StatesGroup):
+    channel = State()
+    add_channel = State()
     photo = State()
     text = State()
     winners = State()
@@ -281,12 +294,14 @@ async def finish_giveaway(bot: Bot, gid: ObjectId):
     winners = random.SystemRandom().sample(parts, k) if k else []
     await giveaways.update_one({"_id": gid}, {"$set": {"winner_ids": [w["uid"] for w in winners]}})
 
+    chat_id = g.get("chat_id") or CHANNEL  # eski konkurslar asosiy kanalda
+
     # Post tagidagi tugmani "tugadi" holatiga o'tkazamiz
     kb = InlineKeyboardBuilder()
     kb.row(btn(f"🏁 Konkurs tugadi ({count})", "danger", callback_data="gdone"))
     try:
         await bot.edit_message_reply_markup(
-            chat_id=CHANNEL, message_id=g["channel_msg_id"], reply_markup=kb.as_markup()
+            chat_id=chat_id, message_id=g["channel_msg_id"], reply_markup=kb.as_markup()
         )
     except Exception as e:
         logging.error(f"Tugmani yangilashda xato: {e}")
@@ -309,7 +324,7 @@ async def finish_giveaway(bot: Bot, gid: ObjectId):
 
     try:
         await bot.send_message(
-            CHANNEL, announce, reply_to_message_id=g["channel_msg_id"]
+            chat_id, announce, reply_to_message_id=g["channel_msg_id"]
         )
     except Exception as e:
         logging.error(f"E'lon yuborishda xato: {e}")
@@ -425,7 +440,7 @@ async def join_giveaway(call: CallbackQuery, bot: Bot):
     u = call.from_user
     if not await is_subscribed(bot, u.id):
         await call.answer(
-            "❌ Qatnashish uchun avval ikkala kanalga ham obuna bo'ling:\n"
+            "❌ Qatnashish uchun avval barcha kanallarga obuna bo'ling:\n"
             + "\n".join(REQUIRED),
             show_alert=True,
         )
@@ -445,7 +460,7 @@ async def join_giveaway(call: CallbackQuery, bot: Bot):
     count = await participants.count_documents({"gid": gid})
     try:
         await bot.edit_message_reply_markup(
-            chat_id=CHANNEL,
+            chat_id=g.get("chat_id") or CHANNEL,
             message_id=g["channel_msg_id"],
             reply_markup=join_kb(str(gid), count),
         )
@@ -582,14 +597,101 @@ async def publish(call: CallbackQuery, state: FSMContext, bot: Bot):
 
 # --- Konkurs yaratish ---
 
+async def check_channel(bot: Bot, chat_ref):
+    """Bot shu kanalda admin va post joylay olsa, bazaga saqlab qaytaradi, aks holda None."""
+    try:
+        chat = await bot.get_chat(chat_ref)
+        m = await bot.get_chat_member(chat.id, bot.id)
+    except Exception as e:
+        logging.warning(f"Kanalni tekshirib bo'lmadi ({chat_ref}): {e}")
+        return None
+    if chat.type != "channel" or m.status != "administrator" or not m.can_post_messages:
+        return None
+    doc = {"title": chat.title, "username": chat.username}
+    await channels.update_one({"_id": chat.id}, {"$set": doc}, upsert=True)
+    return {"_id": chat.id, **doc}
+
+
+def channel_label(c: dict) -> str:
+    return f"@{c['username']}" if c.get("username") else (c.get("title") or str(c["_id"]))
+
+
+async def admin_channels(bot: Bot) -> list:
+    saved = [c["_id"] async for c in channels.find({})]
+    found = {}
+    for ref in saved + [CHANNEL, ACC_CHANNEL, ROBUX_CHANNEL, OTZIV_CHANNEL]:
+        c = await check_channel(bot, ref)
+        if c:
+            found[c["_id"]] = c
+    return list(found.values())
+
+
 @admin_router.callback_query(F.data == "newgive")
-async def newgive(call: CallbackQuery, state: FSMContext):
+async def newgive(call: CallbackQuery, state: FSMContext, bot: Bot):
+    await state.clear()
+    await state.set_state(NewGiveaway.channel)
+    await call.answer("⏳ Kanallar tekshirilmoqda...")
+    items = await admin_channels(bot)
+    kb = InlineKeyboardBuilder()
+    for c in items:
+        kb.row(btn(f"📢 {channel_label(c)}", "primary", callback_data=f"gch:{c['_id']}"))
+    kb.row(btn("➕ Boshqa kanal qo'shish", "success", callback_data="gchadd"))
+    kb.row(btn("❌ Bekor qilish", "danger", callback_data="admin"))
+    text = (
+        "🎁 Konkurs yaratish\n\nQaysi kanalda o'tkazamiz?" if items else
+        "🎁 Bot admin bo'lgan kanal topilmadi. Botni kanalga admin qiling yoki qo'shing."
+    )
+    await safe_edit(call.message, text, kb.as_markup())
+
+
+async def ask_giveaway_photo(message: Message, state: FSMContext, c: dict):
+    await state.update_data(chat_id=c["_id"], chat_label=channel_label(c))
     await state.set_state(NewGiveaway.photo)
-    await call.message.edit_text(
-        "🎁 Konkurs yaratish\n\n🖼 1-qadam: Konkurs uchun rasm yuboring.",
+    await message.answer(
+        f"📢 Kanal: <b>{html.escape(channel_label(c))}</b>\n\n"
+        "🖼 1-qadam: Konkurs uchun rasm yuboring.",
         reply_markup=cancel_kb(),
     )
+
+
+@admin_router.callback_query(NewGiveaway.channel, F.data.startswith("gch:"))
+async def g_channel(call: CallbackQuery, state: FSMContext, bot: Bot):
+    c = await check_channel(bot, int(call.data.split(":", 1)[1]))
+    if not c:
+        await call.answer("❌ Bot bu kanalda admin emas.", show_alert=True)
+        return
     await call.answer()
+    await ask_giveaway_photo(call.message, state, c)
+
+
+@admin_router.callback_query(NewGiveaway.channel, F.data == "gchadd")
+async def g_channel_add(call: CallbackQuery, state: FSMContext):
+    await state.set_state(NewGiveaway.add_channel)
+    await safe_edit(
+        call.message,
+        "➕ Avval botni kanalga ADMIN qiling, keyin kanal <code>@username</code>ini yuboring "
+        "yoki o'sha kanaldan bitta postni forward qiling.",
+        cancel_kb(),
+    )
+    await call.answer()
+
+
+@admin_router.message(NewGiveaway.add_channel, ~F.text.startswith("/"))
+async def g_channel_save(message: Message, state: FSMContext, bot: Bot):
+    origin_chat = getattr(message.forward_origin, "chat", None)
+    if origin_chat:
+        ref = origin_chat.id
+    else:
+        name = (message.text or "").strip().split("t.me/")[-1].lstrip("@").strip("/")
+        ref = f"@{name}" if name else None
+    c = await check_channel(bot, ref) if ref else None
+    if not c:
+        await message.answer(
+            "❌ Kanal topilmadi yoki bot u yerda post joylash huquqiga ega admin emas.",
+            reply_markup=cancel_kb(),
+        )
+        return
+    await ask_giveaway_photo(message, state, c)
 
 
 @admin_router.message(NewGiveaway.photo, F.photo)
@@ -658,7 +760,8 @@ async def g_duration(message: Message, state: FSMContext):
         reply_markup=join_kb("preview", 0),
     )
     await message.answer(
-        "👆 Kanalga shunday joylanadi. Joylaymizmi?", reply_markup=gconfirm_kb()
+        f"👆 {html.escape(data['chat_label'])} kanaliga shunday joylanadi. Joylaymizmi?",
+        reply_markup=gconfirm_kb(),
     )
 
 
@@ -674,13 +777,15 @@ async def g_publish(call: CallbackQuery, state: FSMContext, bot: Bot):
         "status": "active",
         "created": datetime.utcnow(),
         "ends_at": ends_at,
+        "chat_id": data["chat_id"],
+        "chat_label": data["chat_label"],
         "channel_msg_id": None,
     })
     gid = res.inserted_id
 
     try:
         sent = await bot.send_photo(
-            CHANNEL,
+            data["chat_id"],
             data["photo"],
             caption=giveaway_caption(data["text"], data["winners"], fmt_time(ends_at) + " (Toshkent vaqti)"),
             reply_markup=join_kb(str(gid), 0),
@@ -718,6 +823,7 @@ async def g_list(call: CallbackQuery):
         cnt = await participants.count_documents({"gid": g["_id"]})
         lines.append(
             f"{i}. {html.escape(g['title'])}\n"
+            f"   📢 {html.escape(g.get('chat_label') or CHANNEL)}\n"
             f"   👥 {cnt} ta • 🏆 {g['winners']} g'olib • ⏰ {fmt_time(g['ends_at'])}"
         )
         kb.row(btn(f"🏁 {i}-konkursni tugatish", "danger", callback_data=f"gfin:{g['_id']}"))
@@ -785,6 +891,135 @@ async def broadcast_send(message: Message, state: FSMContext, bot: Bot):
             fail += 1
         await asyncio.sleep(0.05)
     await status.edit_text(f"✅ Yuborildi: {ok}\n❌ Yetib bormadi: {fail}", reply_markup=admin_menu())
+
+
+# ---------------- Oztivlar (robux isbotlari) ----------------
+
+def otziv_photos_kb():
+    kb = InlineKeyboardBuilder()
+    kb.row(btn("✅ Tasdiqlash", "success", callback_data="otz_done"))
+    kb.row(btn("🗑 Rasmlarni tozalash", "primary", callback_data="otz_clear"))
+    kb.row(btn("❌ Bekor qilish", "danger", callback_data="admin"))
+    return kb.as_markup()
+
+
+def otziv_caption(amount: int) -> str:
+    return (
+        "⭐️ <b>ROBUX TUSHIRIB BERILDI</b> ⭐️\n\n"
+        f"💎 <b>{amount} Robux</b> tushirib berdik!\n"
+        "✅ Buyurtma muvaffaqiyatli bajarildi\n"
+        "🤝 Ishonchingiz uchun rahmat!\n\n"
+        f"🛒 Robux olish uchun admin: @{ADMIN_CONTACT}"
+    )
+
+
+async def send_otziv(bot: Bot, chat_id, photos: list, caption: str):
+    if len(photos) == 1:
+        await bot.send_photo(chat_id, photos[0], caption=caption)
+        return
+    await bot.send_media_group(chat_id, [
+        InputMediaPhoto(media=fid, caption=caption if i == 0 else None)
+        for i, fid in enumerate(photos)
+    ])
+
+
+@admin_router.callback_query(F.data == "otz")
+async def otz_start(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await state.set_state(Otziv.amount)
+    await safe_edit(call.message, "⭐ <b>Oztivlar</b>\n\nQancha Robux sotdingiz? (masalan: 40)", cancel_kb())
+    await call.answer()
+
+
+@admin_router.message(Otziv.amount, ~F.text.startswith("/"))
+async def otz_amount(message: Message, state: FSMContext):
+    t = (message.text or "").replace(" ", "")
+    if not (t.isascii() and t.isdigit()) or not 1 <= int(t) <= 1_000_000:
+        await message.answer("❗ Faqat son yuboring (masalan: 40).", reply_markup=cancel_kb())
+        return
+    await state.update_data(amount=int(t), photos=[], status_id=None)
+    await state.set_state(Otziv.photos)
+    await message.answer("🖼 Isbot rasmini yuboring (1 tadan 3 tagacha).", reply_markup=cancel_kb())
+
+
+@admin_router.message(Otziv.photos, F.photo)
+async def otz_photo(message: Message, state: FSMContext, bot: Bot):
+    async with get_lock(message.from_user.id):
+        data = await state.get_data()
+        photos = list(data.get("photos", []))
+        if len(photos) >= 3:
+            return  # 3 tadan ortig'i olinmaydi
+        photos.append(message.photo[-1].file_id)
+        if data.get("status_id"):
+            try:
+                await bot.delete_message(message.chat.id, data["status_id"])
+            except Exception:
+                pass
+        sent = await message.answer(
+            f"📸 Qabul qilindi: <b>{len(photos)}/3</b>\n\n«✅ Tasdiqlash» ni bosing"
+            + (" yoki yana rasm yuboring." if len(photos) < 3 else "."),
+            reply_markup=otziv_photos_kb(),
+        )
+        await state.update_data(photos=photos, status_id=sent.message_id)
+
+
+@admin_router.message(Otziv.photos, ~F.text.startswith("/"))
+async def otz_bad_photo(message: Message):
+    await message.answer("❗ Iltimos, oddiy rasm yuboring.", reply_markup=cancel_kb())
+
+
+@admin_router.callback_query(Otziv.photos, F.data == "otz_clear")
+async def otz_clear(call: CallbackQuery, state: FSMContext):
+    await state.update_data(photos=[], status_id=None)
+    await safe_edit(call.message, "🗑 Tozalandi. Rasmlarni qaytadan yuboring (1–3 ta).", cancel_kb())
+    await call.answer()
+
+
+@admin_router.callback_query(Otziv.photos, F.data == "otz_done")
+async def otz_done(call: CallbackQuery, state: FSMContext, bot: Bot):
+    async with get_lock(call.from_user.id):
+        data = await state.get_data()
+    if not data.get("photos"):
+        await call.answer("❗ Avval kamida 1 ta rasm yuboring.", show_alert=True)
+        return
+    await state.set_state(Otziv.confirm)
+    await call.answer()
+    await send_otziv(bot, call.message.chat.id, data["photos"], otziv_caption(data["amount"]))
+    kb = InlineKeyboardBuilder()
+    kb.row(btn("✅ Ha", "success", callback_data="otz_yes"),
+           btn("❌ Yo'q", "danger", callback_data="otz_no"))
+    await call.message.answer("❓ Tasdiqlaysizmi?", reply_markup=kb.as_markup())
+
+
+@admin_router.callback_query(Otziv.confirm, F.data == "otz_no")
+async def otz_no(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await safe_edit(call.message, "❌ Bekor qilindi.", admin_menu())
+    await call.answer()
+
+
+@admin_router.callback_query(Otziv.confirm, F.data == "otz_yes")
+async def otz_yes(call: CallbackQuery, state: FSMContext, bot: Bot):
+    data = await state.get_data()
+    await state.set_state(None)  # ikki marta bosilib ketmasligi uchun
+    await call.answer()
+    try:
+        await send_otziv(bot, OTZIV_CHANNEL, data["photos"], otziv_caption(data["amount"]))
+    except Exception as e:
+        await state.set_state(Otziv.confirm)
+        await call.message.answer(
+            f"❌ Joylab bo'lmadi: {html.escape(str(e))}\n\n"
+            f"Bot {OTZIV_CHANNEL} kanalida ADMIN ekanligini tekshirib, «Ha» ni qayta bosing."
+        )
+        return
+    await state.clear()
+    await otzivlar.insert_one({"amount": data["amount"], "created": datetime.utcnow()})
+    await safe_edit(call.message, f"✅ {OTZIV_CHANNEL} kanaliga joylandi!", admin_menu())
+
+
+@admin_router.callback_query(F.data.startswith(("otz_", "gch")))
+async def admin_stale(call: CallbackQuery):
+    await call.answer("⌛ Sessiya tugagan. Admin paneldan qaytadan boshlang.", show_alert=True)
 
 
 # ---------------- APK va Video bo'limlari ----------------
@@ -1297,7 +1532,7 @@ async def acc_start(call: CallbackQuery, state: FSMContext, bot: Bot):
 @acc_router.callback_query(F.data == "chk_acc")
 async def chk_acc(call: CallbackQuery, state: FSMContext, bot: Bot):
     if not await is_subscribed(bot, call.from_user.id):
-        await call.answer("❌ Siz hali ikkala kanalga ham obuna bo'lmadingiz!", show_alert=True)
+        await call.answer("❌ Siz hali barcha kanallarga obuna bo'lmadingiz!", show_alert=True)
         return
     await begin_acc(call, state)
     await call.answer()
@@ -1619,6 +1854,27 @@ async def acc_stale(call: CallbackQuery):
     await call.answer("⌛ Sessiya tugagan. /start bosib qaytadan boshlang.", show_alert=True)
 
 
+# ---------------- Bot admin qilingan kanallarni eslab qolish ----------------
+
+chat_router = Router()
+
+
+@chat_router.my_chat_member()
+async def bot_status_changed(event: ChatMemberUpdated):
+    chat = event.chat
+    if chat.type != "channel":
+        return
+    m = event.new_chat_member
+    if m.status == "administrator" and m.can_post_messages:
+        await channels.update_one(
+            {"_id": chat.id},
+            {"$set": {"title": chat.title, "username": chat.username}},
+            upsert=True,
+        )
+    else:
+        await channels.delete_one({"_id": chat.id})
+
+
 # ---------------- Web server (Render uchun) va ishga tushirish ----------------
 
 async def health(request):
@@ -1652,6 +1908,7 @@ async def main():
     dp.include_router(admin_router)
     dp.include_router(user_router)
     dp.include_router(acc_router)
+    dp.include_router(chat_router)
 
     # Bir odam bir konkursda faqat bir marta qatnashishi uchun
     await participants.create_index([("gid", 1), ("uid", 1)], unique=True)
