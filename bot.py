@@ -903,13 +903,25 @@ def otziv_photos_kb():
     return kb.as_markup()
 
 
+# Premium emoji ID'lari
+EMOJI_ROBUX = "5341732091111434749"
+EMOJI_DONE = "5201992048781070529"
+EMOJI_THANKS = "5371083214712480452"
+EMOJI_ADMIN = "5199576245641184681"
+
+
+def tg_emoji(emoji_id: str, fallback: str) -> str:
+    """Premium emoji. U ko'rinmaydigan joyda oddiy (fallback) emoji chiqadi."""
+    return f'<tg-emoji emoji-id="{emoji_id}">{fallback}</tg-emoji>'
+
+
 def otziv_caption(amount: int) -> str:
     return (
         "⭐️ <b>ROBUX TUSHIRIB BERILDI</b> ⭐️\n\n"
-        f"💎 <b>{amount} Robux</b> tushirib berdik!\n"
-        "✅ Buyurtma muvaffaqiyatli bajarildi\n"
-        "🤝 Ishonchingiz uchun rahmat!\n\n"
-        f"🛒 Robux olish uchun admin: @{ADMIN_CONTACT}"
+        f"<b>{amount} Robux</b> tushirib berdik! {tg_emoji(EMOJI_ROBUX, '💎')}\n"
+        f"Buyurtma muvaffaqiyatli bajarildi {tg_emoji(EMOJI_DONE, '✅')}\n"
+        f"Ishonchingiz uchun rahmat! {tg_emoji(EMOJI_THANKS, '🤝')}\n\n"
+        f"Robux olish uchun admin: @{ADMIN_CONTACT.lower()} {tg_emoji(EMOJI_ADMIN, '🛒')}"
     )
 
 
